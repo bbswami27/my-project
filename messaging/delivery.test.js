@@ -1,0 +1,25 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { createMessageDelivery } = require('./delivery');
+const alice={id:'alice',name:'Alice',phoneVerified:true};
+const bob={id:'bob',name:'Bob',phoneVerified:true};
+const db={getUser:id=>({alice,bob})[id],findUserByPhone:()=>null,isBlocked:()=>false};
+const emitted=[];
+const io={to(room){return {emit(event,msg){emitted.push({room,event,msg})}}}};
+const body={id:'msg_12345678',recipientId:'bob',text:'hello'};
+(async()=>{
+  const goodPool={query:async()=>({rowCount:1,rows:[{id:body.id}]})};
+  const send=createMessageDelivery({db,pool:goodPool,io});
+  const result=await send(alice,body);
+  assert.equal(result.ok,true);
+  assert.equal(result.status,'sent');
+  assert.equal(emitted.length,2);
+  assert.deepEqual(emitted.map(e=>e.room),['user_bob','user_alice']);
+  const failed=createMessageDelivery({db,pool:{query:async()=>{throw new Error('offline')}},io});
+  const before=emitted.length;
+  assert.equal((await failed(alice,body)).code,'PERSISTENCE_FAILED');
+  assert.equal(emitted.length,before);
+  assert.equal((await send(alice,{...body,recipientId:'unknown'})).code,'INVALID_RECIPIENT');
+  assert.equal((await send(alice,{...body,id:'bad'})).code,'INVALID_MESSAGE');
+  console.log('PASS: messaging delivery adapter tests');
+})().catch(e=>{console.error(e);process.exitCode=1});
