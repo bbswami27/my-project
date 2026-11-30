@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - gitpit-v114-testing
+      - gitpit-combined-repair-review
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,6 +31,9 @@ jobs:
           node --check public/js/v112-final-repair.js
           node --check public/js/post-auth-repairs-v15.js
           node --check public/js/message-delivery-v4.js
+          node --check public/js/app.js
+          node --check public/js/chat.js
+          node --check public/js/calls.js
       - name: Run existing UI regression tests
         run: npm run test:ui
       - name: Verify canonical phonebook identity and email-only registration
