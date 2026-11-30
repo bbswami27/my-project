@@ -253,17 +253,17 @@ class ChatEngine {
   // Stable IDs make this safe with the server's duplicate-message guard.
   async retryUnconfirmedMessages() {
     const accountId = this._chatAccountId;
-    if (!accountId || accountId !== window.AuthManager?.currentUser?.id) return;
+    if (!accountId || String(accountId) !== String(window.AuthManager?.currentUser?.id)) return;
     if (this._messageRetryRunning) return;
     const token = window.AuthManager?.authToken || localStorage.getItem('gitpit_auth_token') || '';
     if (!token) return;
     this._messageRetryRunning = true;
     try {
       for (const chat of this.chats) {
-        if (this._chatAccountId !== accountId) break;
+        if (String(this._chatAccountId) !== String(accountId) || String(window.AuthManager?.currentUser?.id) !== String(accountId)) break;
         if (!chat?.id || chat.isAi || chat.id === 'chat_ai' || chat.id.startsWith('group_')) continue;
         for (const message of (chat.messages || [])) {
-          if (this._chatAccountId !== accountId) break;
+          if (String(this._chatAccountId) !== String(accountId) || String(window.AuthManager?.currentUser?.id) !== String(accountId)) break;
           if (!message?.id || !['pending', 'failed'].includes(message.status)) continue;
           if (String(message.senderId) !== String(accountId)) continue;
           try {
@@ -275,15 +275,17 @@ class ChatEngine {
             if (!response.ok) throw new Error('HTTP ' + response.status);
             const result = await response.json();
             if (!result?.success || result.message?.id !== message.id) throw new Error('Persistence not confirmed');
+            if (String(this._chatAccountId) !== String(accountId)) return;
             message.status = 'sent';
           } catch (error) {
-            message.status = 'failed';
+            if (String(this._chatAccountId) !== String(accountId)) return;
+            if (message.status !== 'sent') message.status = 'failed';
             console.warn('[MESSAGE RETRY] Retained for next reconnect:', message.id, error.message);
           }
           this.saveChats();
         }
       }
-      if (this._chatAccountId === accountId) {
+      if (String(this._chatAccountId) === String(accountId) && String(window.AuthManager?.currentUser?.id) === String(accountId)) {
         this.renderChatList();
         if (this.activeChatId) this.renderMessages();
       }
