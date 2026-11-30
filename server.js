@@ -543,7 +543,12 @@ function deliverMessage(user, body) {
     return null;
   }
   const prior = body.id && db.data.messages.find(m=>m.id===body.id);
-  if (prior) return prior.senderId===user.id && prior.recipientId===target.id ? prior : null;
+  if (prior) {
+    if (String(prior.senderId) !== String(user.id) || String(prior.recipientId) !== String(target.id)) return null;
+    // A retry may be the only delivery attempt after a receiver rejoined its room.
+    io.to(`user_${target.id}`).emit('receive_message', prior);
+    return prior;
+  }
   const msg = db.saveMessage({...body, senderId:user.id,senderName:user.name,senderAvatar:user.avatar,senderPhone:user.phone,recipientId:target.id,recipientPhone:target.phone,createdAt:Date.now()});
   io.to(`user_${user.id}`).to(`user_${target.id}`).emit('receive_message',msg);
   for (const t of db.getPushTokens(target.id)) fcmService.sendPushNotification(t.token,{title:'GitPit',body:'New message',data:{chatId:String(msg.chatId||''),senderId:String(user.id)}});
