@@ -2517,12 +2517,11 @@ class ChatEngine {
       msg.time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     }
 
-    // Check duplicate
-    if (!targetChat.messages.some(m => m.id === msg.id)) {
-      targetChat.messages.push(msg);
-      if (this.activeChatId !== targetChat.id) {
-        targetChat.unreadCount = (targetChat.unreadCount || 0) + 1;
-      }
+    // Retried socket messages must not increment unread count or notify twice.
+    if (targetChat.messages.some(m => m.id === msg.id)) return;
+    targetChat.messages.push(msg);
+    if (this.activeChatId !== targetChat.id) {
+      targetChat.unreadCount = (targetChat.unreadCount || 0) + 1;
     }
 
     this.saveChats();
