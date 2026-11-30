@@ -293,24 +293,56 @@ class ChatEngine {
   }
 
   async restoreServerConversations() {
-    if(!this._chatAccountId)return;
+    const accountId = this._chatAccountId;
+    if (!accountId) return;
+    const isCurrentAccount = () => String(this._chatAccountId) === String(accountId) &&
+      String(window.AuthManager?.currentUser?.id) === String(accountId);
     try {
-      const token=window.AuthManager?.authToken||localStorage.getItem('gitpit_auth_token')||'';
-      if(!token)return;
-      const resp=await fetch((window.API_BASE||'')+'/api/conversations',{headers:{Authorization:'Bearer '+token}});
-      if(!resp.ok)return;
-      const data=await resp.json();
-      if(this._chatAccountId!==window.AuthManager?.currentUser?.id)return;
-      for(const item of (data.conversations||[])) {
-        if(!item?.id || item.id===this._chatAccountId)continue;
-        let ch=this.chats.find(x=>x.id===item.id);
-        if(!ch){ch={id:item.id,name:item.name||'GitPit Member',phone:item.phone||'',avatar:item.avatar||'assets/logo-icon.svg',messages:[],unreadCount:0,isRegistered:true};this.chats.push(ch);}
-        else {ch.name=ch.name||item.name;ch.phone=item.phone||ch.phone;}
-        const history=await fetch((window.API_BASE||'')+'/api/messages/'+encodeURIComponent(item.id),{headers:{Authorization:'Bearer '+token}});
-        if(history.ok){const payload=await history.json();const prior=new Set((ch.messages||[]).map(m=>m.id));for(const m of payload.messages||[])if(!prior.has(m.id)){ch.messages.push(m);prior.add(m.id);}}
+      const token = window.AuthManager?.authToken || localStorage.getItem('gitpit_auth_token') || '';
+      if (!token) return;
+      const headers = {Authorization: 'Bearer ' + token};
+      const response = await fetch((window.API_BASE || '') + '/api/conversations', {headers, cache:'no-store'});
+      if (!response.ok || !isCurrentAccount()) return;
+      const data = await response.json();
+      if (!isCurrentAccount()) return;
+      for (const item of (data.conversations || [])) {
+        if (!isCurrentAccount()) return;
+        if (!item?.id || String(item.id) === String(accountId)) continue;
+        let chat = this.chats.find(c => String(c.id) === String(item.id));
+        if (!chat) {
+          chat = {id:item.id, name:item.name || 'GitPit Member', phone:item.phone || '',
+            avatar:item.avatar || 'assets/logo-icon.svg', messages:[], unreadCount:0, isRegistered:true};
+          this.chats.push(chat);
+        } else {
+          chat.name = chat.name || item.name;
+          chat.phone = chat.phone || item.phone;
+        }
+        const history = await fetch((window.API_BASE || '') + '/api/messages/' +
+          encodeURIComponent(item.id), {headers, cache:'no-store'});
+        if (!isCurrentAccount()) return;
+        if (!history.ok) continue;
+        const payload = await history.json();
+        if (!isCurrentAccount()) return;
+        const prior = new Map((chat.messages || []).filter(m => m?.id).map(m => [String(m.id),m]));
+        for (const message of (payload.messages || [])) {
+          if (!message?.id) continue;
+          const existing = prior.get(String(message.id));
+          if (existing) {
+            if (existing.status === 'pending' || existing.status === 'failed') existing.status = 'sent';
+          } else {
+            chat.messages.push(message);
+            prior.set(String(message.id), message);
+          }
+        }
+        chat.messages.sort((x,y) => (x.createdAt || x.timestamp || 0) - (y.createdAt || y.timestamp || 0));
       }
-      this.saveChats();this.renderChatList();
-    }catch(err){console.warn('[CHAT RESTORE] Network unavailable; cached chats kept');}
+      if (!isCurrentAccount()) return;
+      this.saveChats();
+      this.renderChatList();
+      if (this.activeChatId) this.renderMessages();
+    } catch (error) {
+      console.warn('[CHAT RESTORE] Network unavailable; cached chats kept', error.message);
+    }
   }
 
   saveChats() {
