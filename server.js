@@ -865,23 +865,38 @@ io.on('connection', (socket) => {
     'end_call':['end-call','call_ended']
   };
   for (const [event, outputs] of Object.entries(aliases)) socket.on(event, (data = {}) => {
+    const ending = event === 'end-call' || event === 'end_call';
     const sender = authenticatedCaller();
-    if (!sender) return;
+    if (!sender) {
+      if (ending) console.warn('[HANGUP DIAG] rejected: unauthenticated socket');
+      return;
+    }
     const call = getCall(sender.id, data?.callId);
-    if (!call) return;
+    if (!call) {
+      if (ending) console.warn('[HANGUP DIAG] rejected: no matching active call',
+        {hasCallId: !!data?.callId, activeSessionsForSender: userCallSessions.get(String(sender.id))?.size || 0});
+      return;
+    }
     const userId = String(sender.id);
     const caller = userId === call.callerId;
     const recipient = userId === call.recipientId;
-    if (!caller && !recipient) return;
+    if (!caller && !recipient) {
+      if (ending) console.warn('[HANGUP DIAG] rejected: not participant');
+      return;
+    }
     const accepting = event === 'call-accepted' || event === 'accept_call';
     const rejecting = event === 'call-rejected' || event === 'reject_call';
-    const ending = event === 'end-call' || event === 'end_call';
     if (accepting && (!recipient || call.state !== 'ringing')) return;
     if (rejecting && !recipient) return;
     if (accepting) call.state = 'accepted';
     const peerUserId = caller ? call.recipientId : call.callerId;
     const payload = {...data, callId:call.id, fromSocketId:socket.id,
       responderSocketId:socket.id};
+    if (ending) {
+      const room = io.sockets.adapter.rooms.get(`user_${peerUserId}`);
+      console.log('[HANGUP DIAG] forwarding', {callId:call.id,
+        recipientSocketCount: room?.size || 0, senderSocketConnected: socket.connected});
+    }
     // Never trust arbitrary target socket IDs supplied by the client.
     for (const output of outputs) io.to(`user_${peerUserId}`).emit(output, payload);
     if (ending || rejecting) removeCall(call);
