@@ -2099,7 +2099,7 @@ class ChatEngine {
       time: formattedTime,
       timestamp: Date.now(),
       createdAt: Date.now(),
-      status: 'sent',
+      status: 'pending',
       quote: this.replyingToMessage ? { ...this.replyingToMessage } : null,
       ...(customPayload || {})
     };
@@ -2136,25 +2136,48 @@ class ChatEngine {
       }, 300);
     }
 
-    // Persist via REST API Fallback
-    try {
+    // Confirm persistence instead of silently treating failed requests as sent.
+    // Socket and REST use the same message ID; the server deduplicates them.
+    if (!activeChat.isAi && activeChat.id !== 'chat_ai') {
       const base = window.API_BASE || '';
       const token = localStorage.getItem('gitpit_auth_token') || (window.AuthManager ? window.AuthManager.authToken : '');
+      const messageId = newMsg.id;
+      const accountId = this._chatAccountId;
       fetch(`${base}/api/messages`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': token ? `Bearer ${token}` : ''
         },
-        body: JSON.stringify({
-          ...newMsg,
-          senderPhone: senderPhone,
-          recipientPhone: recipientPhone,
-          recipientId: activeChat.id,
-          isAiChat: activeChat.isAi || activeChat.id === 'chat_ai'
-        })
-      }).catch(() => {});
-    } catch (e) {}
+        body: JSON.stringify(newMsg)
+      }).then(async response => {
+        if (!response.ok) throw new Error(`Message save failed (HTTP ${response.status})`);
+        const result = await response.json();
+        if (!result?.success || result.message?.id !== messageId) {
+          throw new Error('Message persistence was not confirmed');
+        }
+        if (this._chatAccountId !== accountId) return;
+        const chat = this.chats.find(c => c.id === newMsg.chatId);
+        const item = chat?.messages?.find(m => m.id === messageId);
+        if (item) {
+          item.status = 'sent';
+          this.saveChats();
+          if (this.activeChatId === chat.id) this.renderMessages();
+          this.renderChatList();
+        }
+      }).catch(err => {
+        console.warn('[MESSAGE SAVE]', err.message);
+        if (this._chatAccountId !== accountId) return;
+        const chat = this.chats.find(c => c.id === newMsg.chatId);
+        const item = chat?.messages?.find(m => m.id === messageId);
+        if (item) {
+          item.status = 'failed';
+          this.saveChats();
+          if (this.activeChatId === chat.id) this.renderMessages();
+          this.renderChatList();
+        }
+      });
+    }
   }
 
   async handleClientAiReply(userText, userName) {
