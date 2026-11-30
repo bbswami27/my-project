@@ -2169,6 +2169,16 @@ class ChatEngine {
         recipientPhone: recipientPhone,
         recipientId: activeChat.id,
         isAiChat: activeChat.isAi || activeChat.id === 'chat_ai'
+      }, (ack) => {
+        if (!ack?.success || ack.message?.id !== newMsg.id) return;
+        if (this._chatAccountId && this._chatAccountId !== window.AuthManager?.currentUser?.id) return;
+        const savedChat = this.chats.find(c => c.id === newMsg.chatId);
+        const savedMessage = savedChat?.messages?.find(m => m.id === newMsg.id);
+        if (!savedMessage) return;
+        savedMessage.status = 'sent';
+        this.saveChats();
+        if (this.activeChatId === savedChat.id) this.renderMessages();
+        this.renderChatList();
       });
     }
 
@@ -2213,7 +2223,7 @@ class ChatEngine {
         if (this._chatAccountId !== accountId) return;
         const chat = this.chats.find(c => c.id === newMsg.chatId);
         const item = chat?.messages?.find(m => m.id === messageId);
-        if (item) {
+        if (item && item.status !== 'sent') {
           item.status = 'failed';
           this.saveChats();
           if (this.activeChatId === chat.id) this.renderMessages();
