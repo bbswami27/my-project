@@ -105,11 +105,16 @@ class ChatterApp {
           console.log('⚡ Connected to ChatterPatter Socket Server:', this.socket.id, 'via', socketUrl);
           const currentUser = window.AuthManager && window.AuthManager.currentUser ? window.AuthManager.currentUser : null;
           if (currentUser) {
-            this.socket.emit('user_join', {token: localStorage.getItem('gitpit_auth_token') || localStorage.getItem('chatterpatter_token')});
+            this.socket.emit('user_join', {token: localStorage.getItem('gitpit_auth_token') || localStorage.getItem('chatterpatter_token')}, (ack) => {
+              if (!ack?.success) {
+                console.warn('[SOCKET AUTH] Room join not confirmed:', ack?.error);
+                return;
+              }
+              window.ChatEngine?.restoreServerConversations?.();
+              window.CallManager?.reconcileCallSession?.();
+            });
           }
-          if (window.ChatEngine) {
-            window.ChatEngine.syncRegisteredUsers();
-          }
+          if (window.ChatEngine) window.ChatEngine.syncRegisteredUsers();
         });
 
         this.socket.on('user_registered', (newUser) => {
@@ -295,6 +300,7 @@ class ChatterApp {
 
         // 5. Call Ended
         const handleCallEnded = (data) => {
+          console.info('[CALL] Remote hangup received', data?.callId);
           const manager = window.CallManager;
           if (!manager) return;
           if (manager.activeCall) {
