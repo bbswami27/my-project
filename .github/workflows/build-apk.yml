@@ -2,7 +2,7 @@ name: Build Signed GitPit APK
 
 on:
   push:
-    branches: [gitpit-v114-testing]
+    branches: [gitpit-v114-testing, gitpit-combined-repair-review]
     paths: ['.github/workflows/build-apk.yml']
   workflow_dispatch:
 
@@ -56,6 +56,9 @@ jobs:
         run: |
           node --check services/emailOtp.js
           node --check server.js
+          node --check public/js/app.js
+          node --check public/js/chat.js
+          node --check public/js/calls.js
           node --check server-bootstrap.js
           node --check prepare-client-v2.js
           node --check public/js/post-auth-repairs-v15.js
