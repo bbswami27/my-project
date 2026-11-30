@@ -517,6 +517,17 @@ app.get('/api/conversations', requirePhoneVerified, (req, res) => {
   res.json({success:true,conversations});
 });
 
+// Account-scoped call state reconciliation after missed Socket.IO hangup events.
+app.get('/api/calls/active', requirePhoneVerified, (req, res) => {
+  const userId = String(req.currentUser.id);
+  const ids = userCallSessions.get(userId);
+  const calls = [...(ids || [])].map(id => activeCallSessions.get(id))
+    .filter(call => call && (call.callerId === userId || call.recipientId === userId))
+    .map(call => ({callId:call.id, state:call.state}));
+  res.set('Cache-Control', 'private, no-store');
+  res.json({success:true, calls});
+});
+
 // Messages History API
 app.get('/api/messages/:chatId', requirePhoneVerified, (req, res) => {
   const messages = db.getChatMessages(req.params.chatId, req.currentUser ? req.currentUser.id : null);
