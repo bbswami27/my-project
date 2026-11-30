@@ -43,6 +43,8 @@ jobs:
           node messaging/persistence.test.js
           node --check messaging/delivery.js
           node messaging/delivery.test.js
+          node --check messaging/sync.js
+          node messaging/sync.test.js
       - name: Run existing UI regression tests
         run: npm run test:ui
       - name: Verify canonical phonebook identity and email-only registration
