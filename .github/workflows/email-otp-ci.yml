@@ -4,6 +4,7 @@ on:
     branches:
       - gitpit-v114-testing
       - gitpit-combined-repair-review
+      - repair/messaging-rebuild-isolated
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,6 +35,10 @@ jobs:
           node --check public/js/app.js
           node --check public/js/chat.js
           node --check public/js/calls.js
+      - name: Validate isolated messaging routing
+        run: |
+          node --check messaging/routing.js
+          node messaging/routing.test.js
       - name: Run existing UI regression tests
         run: npm run test:ui
       - name: Verify canonical phonebook identity and email-only registration
