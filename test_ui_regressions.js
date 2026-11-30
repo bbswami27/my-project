@@ -30,4 +30,23 @@ assert(!chat.includes('window.MOCK_DATA.demoUsers'), 'demo users remain in conta
 assert(!/constructor\(\)\s*\{[\s\S]{0,180}this\.seedDummyUsers\(\)/.test(database), 'backend seeds dummy users at startup');
 assert(server.includes('Demo-user reset is disabled.'), 'destructive demo reset endpoint remains enabled');
 
+const calls = fs.readFileSync('public/js/calls.js', 'utf8');
+for (const [filename, source] of [
+  ['server.js', server], ['public/js/app.js', app],
+  ['public/js/chat.js', chat], ['public/js/calls.js', calls]
+]) {
+  assert.doesNotThrow(() => new Function(source), filename + ' has invalid JavaScript syntax');
+}
+
+assert(server.includes("app.get('/api/calls/active', requirePhoneVerified"), 'authenticated call reconciliation endpoint missing');
+assert(calls.includes('async reconcileCallSession()'), 'client call reconciliation missing');
+assert(app.includes('window.CallManager.reconcileCallSession?.()'), 'periodic call reconciliation missing');
+assert(app.includes("this.socket.on('end-call', handleCallEnded)"), 'remote hangup listener missing');
+assert(app.includes("this.socket.on('call_ended', handleCallEnded)"), 'legacy hangup listener missing');
+assert(app.includes('window.ChatEngine?.retryUnconfirmedMessages?.()'), 'message retry on reconnect missing');
+assert(chat.includes('async retryUnconfirmedMessages()'), 'retained-message retry missing');
+assert(chat.includes('async restoreServerConversations()'), 'server chat restoration missing');
+assert(chat.includes("if (targetChat.messages.some(m => m.id === msg.id)) return;"), 'duplicate inbound notification guard missing');
+assert(server.includes("io.to(`user_${target.id}`).emit('receive_message', prior)"), 'idempotent retry redelivery missing');
+
 console.log('PASS: UI regression checks');
