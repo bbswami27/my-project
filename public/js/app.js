@@ -111,6 +111,7 @@ class ChatterApp {
                 return;
               }
               window.ChatEngine?.restoreServerConversations?.();
+              window.ChatEngine?.retryUnconfirmedMessages?.();
               window.CallManager?.reconcileCallSession?.();
             });
           }
