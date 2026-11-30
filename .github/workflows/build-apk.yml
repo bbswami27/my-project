@@ -3,7 +3,7 @@ name: Build Signed GitPit APK
 on:
   push:
     branches: [gitpit-v114-testing, gitpit-combined-repair-review]
-    paths: ['.github/workflows/build-apk.yml']
+    paths: ['.github/workflows/build-apk.yml', 'public/js/chat.js']
   workflow_dispatch:
 
 permissions:
