@@ -249,6 +249,49 @@ class ChatEngine {
     this.restoreServerConversations?.();
   }
 
+  // Retry locally retained messages after a confirmed account reconnect.
+  // Stable IDs make this safe with the server's duplicate-message guard.
+  async retryUnconfirmedMessages() {
+    const accountId = this._chatAccountId;
+    if (!accountId || accountId !== window.AuthManager?.currentUser?.id) return;
+    if (this._messageRetryRunning) return;
+    const token = window.AuthManager?.authToken || localStorage.getItem('gitpit_auth_token') || '';
+    if (!token) return;
+    this._messageRetryRunning = true;
+    try {
+      for (const chat of this.chats) {
+        if (this._chatAccountId !== accountId) break;
+        if (!chat?.id || chat.isAi || chat.id === 'chat_ai' || chat.id.startsWith('group_')) continue;
+        for (const message of (chat.messages || [])) {
+          if (this._chatAccountId !== accountId) break;
+          if (!message?.id || !['pending', 'failed'].includes(message.status)) continue;
+          if (String(message.senderId) !== String(accountId)) continue;
+          try {
+            const response = await fetch((window.API_BASE || '') + '/api/messages', {
+              method: 'POST',
+              headers: {'Content-Type':'application/json', 'Authorization':'Bearer ' + token},
+              body: JSON.stringify({...message, recipientId:chat.id, recipientPhone:chat.phone || message.recipientPhone})
+            });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const result = await response.json();
+            if (!result?.success || result.message?.id !== message.id) throw new Error('Persistence not confirmed');
+            message.status = 'sent';
+          } catch (error) {
+            message.status = 'failed';
+            console.warn('[MESSAGE RETRY] Retained for next reconnect:', message.id, error.message);
+          }
+          this.saveChats();
+        }
+      }
+      if (this._chatAccountId === accountId) {
+        this.renderChatList();
+        if (this.activeChatId) this.renderMessages();
+      }
+    } finally {
+      this._messageRetryRunning = false;
+    }
+  }
+
   async restoreServerConversations() {
     if(!this._chatAccountId)return;
     try {
