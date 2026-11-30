@@ -28,6 +28,7 @@ class CallManager {
     this.iceCandidatesQueue = [];
     this.iceRecoveryTimer = null;
     this.iceRecoveryAttempts = 0;
+    this.connectionLossTimer = null;
 
     this.rtcConfig = {
       iceServers: [
@@ -443,6 +444,8 @@ class CallManager {
     if (this.iceRecoveryTimer) clearTimeout(this.iceRecoveryTimer);
     this.iceRecoveryTimer = null;
     this.iceRecoveryAttempts = 0;
+    if (this.connectionLossTimer) clearTimeout(this.connectionLossTimer);
+    this.connectionLossTimer = null;
     if (this.peerConnection) {
       try { this.peerConnection.close(); } catch (e) {}
     }
@@ -490,41 +493,60 @@ class CallManager {
       }
     };
 
-    // Connection State Monitor
-    this.peerConnection.onconnectionstatechange = () => {
-      console.log('⚡ WebRTC Connection State:', this.peerConnection.connectionState);
-      if (this.peerConnection.connectionState === 'connected') {
+    // Connection State Monitor: keep callbacks bound to their original connection.
+    const monitoredPc = this.peerConnection;
+    monitoredPc.onconnectionstatechange = () => {
+      if (this.peerConnection !== monitoredPc || !this.activeCall) return;
+      const state = monitoredPc.connectionState;
+      console.log('[CALL] WebRTC connection state:', state);
+
+      if (state === 'connected') {
         if (this.iceRecoveryTimer) clearTimeout(this.iceRecoveryTimer);
+        if (this.connectionLossTimer) clearTimeout(this.connectionLossTimer);
         this.iceRecoveryTimer = null;
+        this.connectionLossTimer = null;
         this.iceRecoveryAttempts = 0;
-        if (this.activeCall) {
-          this.activeCall.status = 'connected';
-          this.stopRingtone();
+        this.activeCall.status = 'connected';
+        this.stopRingtone();
+        const badge = document.getElementById('call-status-badge');
+        if (badge && (badge.textContent.includes('Ringing') || badge.textContent.includes('Connecting') || badge.textContent.includes('interrupted'))) {
+          badge.textContent = '00:00';
+          this.startCallDurationTimer();
+        }
+        return;
+      }
+
+      if (state === 'closed') {
+        // Only a currently active peer connection may terminate its call.
+        console.info('[CALL] Current peer connection closed; ending call UI');
+        this.endCall(true);
+        return;
+      }
+
+      if (state !== 'disconnected' && state !== 'failed') return;
+      console.warn('[CALL] Peer connection interrupted:', state);
+      const currentCall = this.activeCall;
+
+      // Allow brief network handovers; do not leave a dead call UI indefinitely.
+      if (!this.connectionLossTimer) {
+        this.connectionLossTimer = setTimeout(() => {
+          this.connectionLossTimer = null;
+          if (this.peerConnection !== monitoredPc || this.activeCall !== currentCall) return;
+          if (monitoredPc.connectionState === 'connected') return;
+          console.warn('[CALL] Connection did not recover; closing call UI');
+          this.endCall();
+        }, 15000);
+      }
+
+      if (!this.iceRecoveryTimer) {
+        this.iceRecoveryTimer = setTimeout(() => {
+          this.iceRecoveryTimer = null;
+          if (this.peerConnection !== monitoredPc || this.activeCall !== currentCall || monitoredPc.signalingState === 'closed') return;
+          if (monitoredPc.connectionState === 'connected') return;
+          // ICE restart requires renegotiation, which this app does not yet implement.
           const badge = document.getElementById('call-status-badge');
-          if (badge && (badge.textContent.includes('Ringing') || badge.textContent.includes('Connecting'))) {
-            badge.textContent = '00:00';
-            this.startCallDurationTimer();
-          }
-        }
-      } else if (this.peerConnection.connectionState === 'disconnected' || this.peerConnection.connectionState === 'failed') {
-        // A short network handover is not necessarily a terminated call.
-        console.warn('[CALL] Peer connection interrupted:', this.peerConnection.connectionState);
-        const pc = this.peerConnection;
-        if (!this.iceRecoveryTimer && this.activeCall) {
-          this.iceRecoveryTimer = setTimeout(async () => {
-            this.iceRecoveryTimer = null;
-            if (this.peerConnection !== pc || !this.activeCall || pc.signalingState === 'closed') return;
-            if (pc.connectionState === 'connected') return;
-            // ICE restart must be negotiated by the existing caller/callee signaling path.
-            // Do not emit an unrecognized offer or silently mark the call connected.
-            if (this.iceRecoveryAttempts++ < 1) {
-              try { pc.restartIce(); console.info('[CALL] ICE restart requested; renegotiation required'); }
-              catch (err) { console.warn('[CALL] ICE restart unavailable:', err.message); }
-            }
-            const badge = document.getElementById('call-status-badge');
-            if (badge) badge.textContent = 'Connection interrupted';
-          }, 4000);
-        }
+          if (badge) badge.textContent = 'Connection interrupted';
+        }, 4000);
       }
     };
   }
@@ -912,6 +934,8 @@ emitSocketEvent(eventName, payload) {
   // CALL TERMINATION & LOGS
   // ==========================================
   endCall(isRemote = false) {
+    if (this.connectionLossTimer) clearTimeout(this.connectionLossTimer);
+    this.connectionLossTimer = null;
     if (this.iceRecoveryTimer) clearTimeout(this.iceRecoveryTimer);
     this.iceRecoveryTimer = null;
     this.iceRecoveryAttempts = 0;
