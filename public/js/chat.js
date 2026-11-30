@@ -1214,13 +1214,19 @@ class ChatEngine {
 
   async loadMessagesFromServer(chatId) {
     if (!chatId || chatId === 'chat_ai') return;
+    const accountId = this._chatAccountId;
+    const currentAccount = () => String(this._chatAccountId) === String(accountId) &&
+      String(window.AuthManager?.currentUser?.id) === String(accountId);
+    if (!accountId || !currentAccount()) return;
     try {
       const base = window.API_BASE || '';
       const token = localStorage.getItem('gitpit_auth_token') || (window.AuthManager ? window.AuthManager.authToken : '');
       const resp = await fetch(`${base}/api/messages/${chatId}`, {
         headers: { 'Authorization': token ? `Bearer ${token}` : '' }
       });
+      if (!resp.ok || !currentAccount()) return;
       const data = await resp.json();
+      if (!currentAccount()) return;
       const messagesList = Array.isArray(data) ? data : (data && data.messages ? data.messages : []);
       const cleanPhone = (chatId || '').replace(/\D/g, '').slice(-10);
       const chat = this.chats.find(c => c.id === chatId || (cleanPhone && c.phone && c.phone.replace(/\D/g, '').includes(cleanPhone)));
@@ -1229,6 +1235,9 @@ class ChatEngine {
           const exists = chat.messages.some(m => m.id === serverMsg.id);
           if (!exists) {
             chat.messages.push(serverMsg);
+          } else {
+            const local = chat.messages.find(m => m.id === serverMsg.id);
+            if (local && (local.status === 'pending' || local.status === 'failed')) local.status = 'sent';
           }
         });
         chat.messages.sort((a, b) => (a.createdAt || a.timestamp || 0) - (b.createdAt || b.timestamp || 0));
