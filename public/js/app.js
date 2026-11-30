@@ -118,6 +118,16 @@ class ChatterApp {
           if (window.ChatEngine) window.ChatEngine.syncRegisteredUsers();
         });
 
+        // Socket events can be missed while an Android WebView is suspended.
+        // Reconcile only an existing call, without changing messages or login state.
+        if (!this._callReconcileInterval) {
+          this._callReconcileInterval = setInterval(() => {
+            if (this.socket?.connected && window.CallManager?.activeCall?.callId) {
+              window.CallManager.reconcileCallSession?.();
+            }
+          }, 10000);
+        }
+
         this.socket.on('user_registered', (newUser) => {
           console.log('👥 New user registered on network:', newUser);
           if (window.ChatEngine) {
