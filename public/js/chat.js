@@ -2170,6 +2170,13 @@ class ChatEngine {
     const senderAvatar = currentUser ? currentUser.avatar : '';
     const senderPhone = currentUser ? currentUser.phone : '';
     const recipientPhone = activeChat ? (activeChat.phone || '') : '';
+    // A chat can retain a phone-number/legacy ID after contacts are synced.
+    // Resolve the canonical registered account before routing messages.
+    const matchingUser = (this.registeredUsers || []).find(u =>
+      String(u.id) === String(activeChat.id) ||
+      (recipientPhone && u.phone && String(u.phone).replace(/\D/g, '').slice(-10) === String(recipientPhone).replace(/\D/g, '').slice(-10)) ||
+      (activeChat.email && u.email && String(u.email).toLowerCase() === String(activeChat.email).toLowerCase()));
+    const recipientId = matchingUser?.id || activeChat.id;
     const formattedTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
     const newMsg = {
@@ -2180,7 +2187,7 @@ class ChatEngine {
       senderAvatar: senderAvatar,
       senderPhone: senderPhone,
       recipientPhone: recipientPhone,
-      recipientId: activeChat.id,
+      recipientId: recipientId,
       text: text,
       time: formattedTime,
       timestamp: Date.now(),
@@ -2210,7 +2217,7 @@ class ChatEngine {
         ...newMsg,
         senderPhone: senderPhone,
         recipientPhone: recipientPhone,
-        recipientId: activeChat.id,
+        recipientId: recipientId,
         isAiChat: activeChat.isAi || activeChat.id === 'chat_ai'
       }, (ack) => {
         if (!ack?.success || ack.message?.id !== newMsg.id) return;
