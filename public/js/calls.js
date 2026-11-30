@@ -7,6 +7,7 @@ class CallManager {
     this.callLogs = [];
     this.activeCall = null;
     this.pendingIncomingCall = null;
+    this.pendingHangup = null;
     this.peerConnection = null;
     this.localStream = null;
     this.screenStream = null;
@@ -17,7 +18,7 @@ class CallManager {
     this.ringtoneOsc1 = null;
     this.ringtoneOsc2 = null;
     this.ringtoneInterval = null;
-    
+
     this.isMicMuted = false;
     this.isSpeakerMuted = false;
     this.isCameraOff = false;
@@ -25,6 +26,8 @@ class CallManager {
     this.currentFacingMode = 'user';
     this.groupParticipants = [];
     this.iceCandidatesQueue = [];
+    this.iceRecoveryTimer = null;
+    this.iceRecoveryAttempts = 0;
 
     this.rtcConfig = {
       iceServers: [
@@ -53,6 +56,12 @@ class CallManager {
 
     this.bindEvents();
     this.renderCallsTab();
+    // Keep local history while fetching account-scoped durable history.
+    this.refreshServerCalls();
+    window.addEventListener('focus', () => this.refreshServerCalls());
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) this.refreshServerCalls();
+    });
   }
 
   bindEvents() {
@@ -134,7 +143,7 @@ class CallManager {
   // ==========================================
   // INCOMING CALL PROMPT & ANSWERING
   // ==========================================
-  showIncomingCallPrompt(callerDisplayName, callerAvatar, callType = 'audio', callerId = null, callerSocketId = null, signalData = null, callerPhone = '') {
+  showIncomingCallPrompt(callerDisplayName, callerAvatar, callType = 'audio', callerId = null, callerSocketId = null, signalData = null, callerPhone = '', callId = null) {
     // Check Privacy Settings (Always allow demo users and registered contacts)
     const videoPrivacy = localStorage.getItem('gitpit_video_call_privacy') || 'everyone';
     const isDemoCaller = ['user_9811122334', 'user_9822233445', 'user_9833344556', 'user_9844455667'].includes(callerId);
@@ -152,7 +161,8 @@ class CallManager {
       contactId: callerId,
       callerPhone: callerPhone,
       callerSocketId: callerSocketId,
-      signalData: signalData
+      signalData: signalData,
+      callId: callId
     };
     this.iceCandidatesQueue = [];
 
@@ -205,7 +215,7 @@ class CallManager {
 
   async answerIncomingCall(acceptedType = 'audio') {
     if (!this.pendingIncomingCall) return;
-    const { name, avatar, contactId, callerSocketId, signalData, callerPhone } = this.pendingIncomingCall;
+    const { name, avatar, contactId, callerSocketId, signalData, callerPhone, callId } = this.pendingIncomingCall;
     this.stopRingtone();
 
     const promptModal = document.getElementById('incoming-call-prompt-modal');
@@ -218,6 +228,7 @@ class CallManager {
       contactId,
       callerPhone,
       callerSocketId,
+      callId,
       direction: 'incoming',
       status: 'connecting'
     };
@@ -272,6 +283,7 @@ class CallManager {
       // 5. Send Answer via Socket.IO
       const currentUser = window.AuthManager ? window.AuthManager.currentUser : null;
       this.emitSocketEvent('call-accepted', {
+        callId: this.activeCall?.callId || undefined,
         to: callerSocketId,
         callerId: contactId,
         callerPhone: callerPhone,
@@ -299,19 +311,20 @@ class CallManager {
 
   declineIncomingCall() {
     if (!this.pendingIncomingCall) return;
-    const { contactId, callerSocketId, callerPhone } = this.pendingIncomingCall;
+    const { contactId, callerSocketId, callerPhone, callId } = this.pendingIncomingCall;
     this.stopRingtone();
 
     const promptModal = document.getElementById('incoming-call-prompt-modal');
     if (promptModal) promptModal.classList.remove('active');
 
-    this.sendRejectSignal(callerSocketId, contactId, callerPhone);
+    this.sendRejectSignal(callerSocketId, contactId, callerPhone, callId);
     this.pendingIncomingCall = null;
   }
 
-  sendRejectSignal(callerSocketId, contactId, callerPhone) {
+  sendRejectSignal(callerSocketId, contactId, callerPhone, callId = null) {
     const currentUser = window.AuthManager ? window.AuthManager.currentUser : null;
     this.emitSocketEvent('call-rejected', {
+      callId: callId || this.pendingIncomingCall?.callId || undefined,
       to: callerSocketId,
       callerId: contactId,
       callerPhone: callerPhone,
@@ -334,6 +347,7 @@ class CallManager {
       name,
       avatar: avatar || 'assets/logo-icon.svg',
       type,
+      callId: null,
       contactId,
       direction: 'outgoing',
       status: 'ringing'
@@ -426,6 +440,9 @@ class CallManager {
     try { const r=await fetch(`${window.API_BASE}/api/webrtc/ice-servers`,{headers:{Authorization:`Bearer ${token}`},signal:AbortSignal.timeout(5000)}); if(r.ok){const d=await r.json();if(Array.isArray(d.iceServers))this.rtcConfig.iceServers=d.iceServers;} } catch(e) { console.warn('ICE configuration unavailable'); }
   }
   createPeerConnection(targetSocketId = null, targetUserId = null, targetPhone = '') {
+    if (this.iceRecoveryTimer) clearTimeout(this.iceRecoveryTimer);
+    this.iceRecoveryTimer = null;
+    this.iceRecoveryAttempts = 0;
     if (this.peerConnection) {
       try { this.peerConnection.close(); } catch (e) {}
     }
@@ -443,6 +460,7 @@ class CallManager {
     this.peerConnection.onicecandidate = (event) => {
       if (event.candidate) {
         this.emitSocketEvent('ice-candidate', {
+          callId: this.activeCall?.callId || this.pendingIncomingCall?.callId || undefined,
           candidate: event.candidate,
           to: targetSocketId,
           targetUserId: targetUserId,
@@ -455,7 +473,7 @@ class CallManager {
     this.peerConnection.ontrack = (event) => {
       console.log('⚡ WebRTC Remote track received:', event.track.kind);
       const remoteStream = event.streams[0] || new MediaStream([event.track]);
-      
+
       const remoteVideo = document.getElementById('remote-video-feed');
       const remoteAudio = document.getElementById('remote-audio-feed');
       const remoteBox = document.getElementById('remote-caller-box');
@@ -476,6 +494,9 @@ class CallManager {
     this.peerConnection.onconnectionstatechange = () => {
       console.log('⚡ WebRTC Connection State:', this.peerConnection.connectionState);
       if (this.peerConnection.connectionState === 'connected') {
+        if (this.iceRecoveryTimer) clearTimeout(this.iceRecoveryTimer);
+        this.iceRecoveryTimer = null;
+        this.iceRecoveryAttempts = 0;
         if (this.activeCall) {
           this.activeCall.status = 'connected';
           this.stopRingtone();
@@ -486,73 +507,158 @@ class CallManager {
           }
         }
       } else if (this.peerConnection.connectionState === 'disconnected' || this.peerConnection.connectionState === 'failed') {
-        console.warn('WebRTC Disconnected or Failed');
+        // A short network handover is not necessarily a terminated call.
+        console.warn('[CALL] Peer connection interrupted:', this.peerConnection.connectionState);
+        const pc = this.peerConnection;
+        if (!this.iceRecoveryTimer && this.activeCall) {
+          this.iceRecoveryTimer = setTimeout(async () => {
+            this.iceRecoveryTimer = null;
+            if (this.peerConnection !== pc || !this.activeCall || pc.signalingState === 'closed') return;
+            if (pc.connectionState === 'connected') return;
+            // ICE restart must be negotiated by the existing caller/callee signaling path.
+            // Do not emit an unrecognized offer or silently mark the call connected.
+            if (this.iceRecoveryAttempts++ < 1) {
+              try { pc.restartIce(); console.info('[CALL] ICE restart requested; renegotiation required'); }
+              catch (err) { console.warn('[CALL] ICE restart unavailable:', err.message); }
+            }
+            const badge = document.getElementById('call-status-badge');
+            if (badge) badge.textContent = 'Connection interrupted';
+          }, 4000);
+        }
       }
     };
   }
 
-  async handleCallAccepted(data) {
-    console.log('⚡ Handling call-accepted signaling answer:', data);
-    this.stopRingtone();
-    if (!this.activeCall || !this.peerConnection) return;
 
+async handleCallAccepted(data) {
+  if (!this.activeCall || !this.peerConnection) return;
+  if (data?.callId && this.activeCall.callId && String(data.callId) !== String(this.activeCall.callId)) return;
+  if (data?.callId && !this.activeCall.callId) this.activeCall.callId = data.callId;
+  if (this.activeCall.direction !== 'outgoing') return;
+  if (!data?.signal || data.signal.type !== 'answer') return;
+
+  const pc = this.peerConnection;
+
+  if (this._applyingCallAnswer ||
+      pc.signalingState !== 'have-local-offer') {
+    console.info('[CALL] Duplicate or late answer ignored');
+    return;
+  }
+
+  this._applyingCallAnswer = true;
+
+  try {
+    await pc.setRemoteDescription(
+      new RTCSessionDescription(data.signal)
+    );
+
+    if (this.peerConnection !== pc || !this.activeCall) return;
+
+    await this.drainIceCandidatesQueue();
+
+    this.stopRingtone();
+    this.activeCall.status = 'connected';
+
+    const badge = document.getElementById('call-status-badge');
+    if (badge) badge.textContent = '00:00';
+
+    this.startCallDurationTimer();
+  } catch (err) {
+    console.error('[CALL] Answer processing error:', err);
+  } finally {
+    this._applyingCallAnswer = false;
+  }
+}
+
+
+async handleIceCandidate(data) {
+  if (!data || !data.candidate) return;
+  const current = this.activeCall || this.pendingIncomingCall;
+  if (!current) return;
+  if (data.callId && current.callId && String(data.callId) !== String(current.callId)) return;
+
+  const candidate = new RTCIceCandidate(data.candidate);
+
+  if (this.peerConnection?.remoteDescription?.type) {
     try {
-      if (data.signal) {
-        await this.peerConnection.setRemoteDescription(new RTCSessionDescription(data.signal));
-        await this.drainIceCandidatesQueue();
-      }
-      this.activeCall.status = 'connected';
-      const badge = document.getElementById('call-status-badge');
-      if (badge) badge.textContent = '00:00';
-      this.startCallDurationTimer();
+      await this.peerConnection.addIceCandidate(candidate);
     } catch (err) {
-      console.error('Error setting remote description on call-accepted:', err);
+      console.warn('Error adding ICE candidate:', err);
     }
+  } else {
+    this.iceCandidatesQueue.push(candidate);
   }
+}
 
-  async handleIceCandidate(data) {
-    if (!data || !data.candidate) return;
-    const candidate = new RTCIceCandidate(data.candidate);
-
-    if (this.peerConnection && this.peerConnection.remoteDescription && this.peerConnection.remoteDescription.type) {
-      try {
+async drainIceCandidatesQueue() {
+  while (this.iceCandidatesQueue.length > 0) {
+    const candidate = this.iceCandidatesQueue.shift();
+    try {
+      if (this.peerConnection) {
         await this.peerConnection.addIceCandidate(candidate);
-      } catch (err) {
-        console.warn('Error adding ICE candidate:', err);
       }
-    } else {
-      this.iceCandidatesQueue.push(candidate);
+    } catch (err) {
+      console.warn('Error draining ICE candidate:', err);
     }
   }
+}
 
-  async drainIceCandidatesQueue() {
-    while (this.iceCandidatesQueue.length > 0) {
-      const candidate = this.iceCandidatesQueue.shift();
-      try {
-        if (this.peerConnection) {
-          await this.peerConnection.addIceCandidate(candidate);
-        }
-      } catch (e) {
-        console.warn('Error draining ICE candidate:', e);
+handleCallRejected(data) {
+  if (data?.callId && this.activeCall?.callId && String(data.callId) !== String(this.activeCall.callId)) return;
+  console.log('Call rejected by peer');
+  this.stopRingtone();
+
+  if (this.activeCall) {
+    const badge = document.getElementById('call-status-badge');
+    if (badge) badge.textContent = 'Call Declined';
+    const rejectedCall = this.activeCall;
+    setTimeout(() => { if (this.activeCall === rejectedCall) this.endCall(true); }, 1200);
+  }
+}
+
+handleCallStarted(data) {
+  if (!data?.callId || !this.activeCall || this.activeCall.direction !== 'outgoing') return;
+  if (this.activeCall.callId && String(this.activeCall.callId) !== String(data.callId)) return;
+  if (data.recipientId && this.activeCall.contactId &&
+      String(data.recipientId) !== String(this.activeCall.contactId)) return;
+  this.activeCall.callId = data.callId;
+}
+
+dismissIncomingCall() {
+  this.stopRingtone();
+  this.pendingIncomingCall = null;
+  const prompt = document.getElementById('incoming-call-prompt-modal');
+  if (prompt) prompt.classList.remove('active');
+}
+
+// Retry only a known session's hangup, briefly, after reconnect. Never replay ID-less hangups.
+queueHangup(callId) {
+  if (!callId) return;
+  this.pendingHangup = {callId, expiresAt: Date.now() + 30000};
+  const socket = window.ChatterApp?.socket;
+  if (!socket) return;
+  if (!this._hangupReconnectHandler) {
+    this._hangupReconnectHandler = () => {
+      const pending = this.pendingHangup;
+      this.pendingHangup = null;
+      if (pending && Date.now() < pending.expiresAt) {
+        socket.emit('end-call', {callId: pending.callId, timestamp: Date.now()});
       }
-    }
+    };
+    socket.on('connect', this._hangupReconnectHandler);
   }
+}
 
-  handleCallRejected(data) {
-    console.log('🚫 Call was rejected by peer');
-    this.stopRingtone();
-    if (this.activeCall) {
-      const badge = document.getElementById('call-status-badge');
-      if (badge) badge.textContent = 'Call Declined 🚫';
-      setTimeout(() => this.endCall(true), 1200);
-    }
-  }
+emitSocketEvent(eventName, payload) {
+  const socket = window.ChatterApp?.socket;
 
-  emitSocketEvent(eventName, payload) {
-    if (window.ChatterApp && window.ChatterApp.socket && window.ChatterApp.socket.connected) {
-      window.ChatterApp.socket.emit(eventName, payload);
-    }
+  if (socket?.connected) {
+    socket.emit(eventName, payload);
+  } else {
+    console.warn('[CALL] Socket disconnected:', eventName);
   }
+}
+
 
   // ==========================================
   // LOCAL MEDIA CAPTURE & CONTROLS
@@ -744,7 +850,7 @@ class CallManager {
       try {
         this.screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
         const screenTrack = this.screenStream.getVideoTracks()[0];
-        
+
         if (this.peerConnection) {
           const senders = this.peerConnection.getSenders();
           const videoSender = senders.find(s => s.track && s.track.kind === 'video');
@@ -806,6 +912,9 @@ class CallManager {
   // CALL TERMINATION & LOGS
   // ==========================================
   endCall(isRemote = false) {
+    if (this.iceRecoveryTimer) clearTimeout(this.iceRecoveryTimer);
+    this.iceRecoveryTimer = null;
+    this.iceRecoveryAttempts = 0;
     this.stopRingtone();
     this.stopCallDurationTimer();
     this.stopLocalStream();
@@ -818,7 +927,9 @@ class CallManager {
     }
 
     if (!isRemote && this.activeCall) {
+      if (!window.ChatterApp?.socket?.connected) this.queueHangup(this.activeCall.callId);
       this.emitSocketEvent('end-call', {
+        callId: this.activeCall.callId || undefined,
         callerId: this.activeCall.contactId,
         timestamp: Date.now()
       });
@@ -827,7 +938,7 @@ class CallManager {
     if (this.activeCall) {
       const durationFormatted = this.formatDuration(this.callSeconds);
       const isMissed = (this.activeCall.status === 'ringing' || this.callSeconds === 0);
-      
+
       const logEntry = {
         id: 'call_' + Date.now(),
         contactId: this.activeCall.contactId,
@@ -844,6 +955,8 @@ class CallManager {
       this.callLogs.unshift(logEntry);
       this.saveCalls();
       this.renderCallsTab();
+      // Preserve the local entry if offline; retry upload on the next refresh.
+      this.uploadCallLog(logEntry);
     }
 
     this.activeCall = null;
@@ -967,6 +1080,46 @@ class CallManager {
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   }
 
+  async uploadCallLog(log) {
+    const token = localStorage.getItem('gitpit_auth_token') || localStorage.getItem('chatterpatter_token');
+    if (!token || !log?.contactId || !window.API_BASE) return;
+    try {
+      const response = await fetch(`${window.API_BASE}/api/calls`, {
+        method: 'POST', headers: {'Content-Type':'application/json', Authorization:`Bearer ${token}`},
+        body: JSON.stringify({...log, receiverId:log.contactId})
+      });
+      if (response.ok) {
+        log.serverSynced = true;
+        this.saveCalls();
+      } else console.warn('[CALL HISTORY] server rejected log:', response.status);
+    } catch (error) { console.warn('[CALL HISTORY] upload deferred:', error.message); }
+  }
+
+  async refreshServerCalls() {
+    const token = localStorage.getItem('gitpit_auth_token') || localStorage.getItem('chatterpatter_token');
+    if (!token || !window.API_BASE || this._callHistoryLoading) return;
+    this._callHistoryLoading = true;
+    try {
+      const response = await fetch(`${window.API_BASE}/api/calls`, {
+        headers:{Authorization:`Bearer ${token}`}, cache:'no-store'
+      });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!Array.isArray(data.callLogs)) return;
+      const merged = new Map();
+      for (const log of [...this.callLogs, ...data.callLogs]) {
+        if (log?.id) merged.set(log.id, {...(merged.get(log.id)||{}), ...log});
+      }
+      this.callLogs = [...merged.values()].sort((a,b) => Number(b.createdAt||b.timestamp||0)-Number(a.createdAt||a.timestamp||0));
+      this.saveCalls();
+      this.renderCallsTab();
+      // Do not upload historical local-only records automatically: their owner
+      // cannot be authenticated reliably after account changes.
+
+    } catch (error) { console.warn('[CALL HISTORY] sync unavailable:', error.message); }
+    finally { this._callHistoryLoading = false; }
+  }
+
   saveCalls() {
     localStorage.setItem('gitpit_calls', JSON.stringify(this.callLogs));
   }
@@ -994,7 +1147,7 @@ class CallManager {
       const isVideo = log.type === 'video';
       const isMissed = log.status === 'missed';
       const isOutgoing = log.direction === 'outgoing';
-      
+
       let displayTime = log.time || 'Recently';
       if (log.timestamp) {
         const d = new Date(log.timestamp);

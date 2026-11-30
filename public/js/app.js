@@ -251,10 +251,16 @@ class ChatterApp {
               callData.callerId || ('user_' + cleanCallerPhone),
               callData.fromSocketId || callData.callerSocketId,
               callData.signalData,
-              callData.callerPhone || ''
+              callData.callerPhone || '',
+              callData.callId || null
             );
           }
         };
+
+        // Associate server-created session ID with the outgoing call.
+        this.socket.on('call-started', (data) => {
+          window.CallManager?.handleCallStarted(data);
+        });
 
         // 1. Incoming Call Offer
         this.socket.on('incoming-call', handleIncomingCall);
@@ -288,9 +294,17 @@ class ChatterApp {
         this.socket.on('call_rejected', handleCallRejected);
 
         // 5. Call Ended
-        const handleCallEnded = () => {
-          if (window.CallManager && window.CallManager.activeCall) {
-            window.CallManager.endCall(true);
+        const handleCallEnded = (data) => {
+          const manager = window.CallManager;
+          if (!manager) return;
+          if (manager.activeCall) {
+            if (data?.callId && manager.activeCall.callId &&
+                String(data.callId) !== String(manager.activeCall.callId)) return;
+            manager.endCall(true);
+          } else if (manager.pendingIncomingCall) {
+            if (data?.callId && manager.pendingIncomingCall.callId &&
+                String(data.callId) !== String(manager.pendingIncomingCall.callId)) return;
+            manager.dismissIncomingCall();
           }
         };
         this.socket.on('end-call', handleCallEnded);

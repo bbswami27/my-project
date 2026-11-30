@@ -99,6 +99,26 @@ app.get('/api/fcm/check', (req, res) => {
 // Active Sockets Mapping: socketId -> user profile
 const activeUsers = new Map();
 
+// Authenticated active call sessions.
+// Key: callId, Value: participating registered user IDs.
+const activeCallSessions = new Map();
+
+// User ID -> active call IDs.
+const userCallSessions = new Map();
+
+// Reclaim abandoned in-memory call sessions; never touch stored messages/history.
+setInterval(() => {
+  const now = Date.now();
+  for (const call of activeCallSessions.values()) {
+    if (now - call.createdAt < 2 * 60 * 60 * 1000) continue;
+    activeCallSessions.delete(call.id);
+    for (const id of [call.callerId, call.recipientId]) {
+      const ids = userCallSessions.get(id);
+      if (ids) { ids.delete(call.id); if (!ids.size) userCallSessions.delete(id); }
+    }
+  }
+}, 60000).unref();
+
 // ==========================================
 // AUTHENTICATION MIDDLEWARE
 // ==========================================
@@ -589,6 +609,7 @@ app.post('/api/calls', requirePhoneVerified, (req, res) => {
     ...body,callerId:caller.id,callerName:caller.name,callerPhone:caller.phoneVerified?(caller.phone||''):'',
     receiverId:receiver.id,receiverName:receiver.name,receiverPhone:receiver.phoneVerified?(receiver.phone||''):''
   });
+  if (!log) return res.status(409).json({success:false,error:"Call ID belongs to a different participant pair"});
   res.json({ success: true, callLog: log });
 });
 
@@ -617,7 +638,12 @@ app.post('/api/status', requirePhoneVerified, (req, res) => {
     author: req.currentUser.name,
     avatar: req.currentUser.avatar
   });
-  io.to(`user_${req.currentUser.id}`).emit('new_status_update', status);
+  // Deliver status updates to authenticated sockets only, including other users.
+  for (const peer of io.sockets.sockets.values()) {
+    if (peer.data && peer.data.token && db.validateSession(peer.data.token)) {
+      peer.emit('new_status_update', status);
+    }
+  }
   res.json({ success: true, status });
 });
 
@@ -753,43 +779,116 @@ io.on('connection', (socket) => {
     next(new Error('Authentication required'));
   });
   socket.on('send_message', (body,ack)=>{
-    const msg=deliverMessage(activeUsers.get(socket.id),body||{});
-    if(typeof ack==='function') ack({success:!!msg,message:msg});
+    // Revalidate the session at delivery time, not only when the socket first joined.
+    const auth=db.validateSession(socket.data.token);
+    const sender=auth?.user;
+    if (!sender || !(sender.phoneVerified || sender.emailVerified)) {
+      if(typeof ack==='function') ack({success:false,error:'Session expired; reconnect and sign in again'});
+      return;
+    }
+    const msg=deliverMessage(sender,body||{});
+    if(typeof ack==='function') ack({success:!!msg,message:msg,error:msg?undefined:'Recipient unavailable or message rejected'});
   });
 
-  // Calls are routed only between authenticated participants.
-  const callPeers = socket.data.callPeers = new Set();
-  function startCall(data={}) {
-    const sender=activeUsers.get(socket.id);
-    const target=db.getUser(data.userToCall||data.recipientId)||db.findUserByPhone(data.recipientPhone);
-    if (!sender || !(target?.phoneVerified || target?.emailVerified) || db.isBlocked(sender.id,target.id)) {
-      console.warn('[CALL ROUTE] rejected: caller not authenticated or recipient not registered');
-      return socket.emit('call-rejected',{reason:'Recipient not available'});
-    }
-    const room = io.sockets.adapter.rooms.get(`user_${target.id}`);
-    const peerId=[...(room||[])].find(id=>id!==socket.id && io.sockets.sockets.has(id));
-    if (!peerId) {
-      console.warn('[CALL ROUTE] recipient offline / socket not joined');
-      for(const t of db.getPushTokens(target.id)) fcmService.sendCallNotification(t.token,{callerName:sender.name,callerId:sender.id,callType:data.callType||data.type,callId:data.callId});
-      return socket.emit('call-rejected',{reason:'Recipient offline'});
-    }
-    const remote=io.sockets.sockets.get(peerId); if(!remote) return;
-    callPeers.add(remote.id); remote.data.callPeers.add(socket.id);
-    const payload={...data,callerId:sender.id,callerName:sender.name,callerPhone:sender.phone,fromSocketId:socket.id,callerSocketId:socket.id};
-    console.log('[CALL ROUTE] delivered to authenticated recipient socket');
-    remote.emit('incoming-call',payload); remote.emit('incoming_call',payload);
+  // Authenticated call sessions: account IDs remain stable across socket reconnects.
+  function authenticatedCaller() {
+    const user = db.validateSession(socket.data.token)?.user;
+    return user && (user.phoneVerified || user.emailVerified) ? user : null;
   }
-  for(const event of ['call-user','call_user']) socket.on(event,startCall);
-  const aliases={'call-accepted':['call-accepted','call_accepted'],accept_call:['call-accepted','call_accepted'],'ice-candidate':['ice-candidate','ice_candidate'],ice_candidate:['ice-candidate','ice_candidate'],'call-rejected':['call-rejected','call_rejected'],reject_call:['call-rejected','call_rejected'],'end-call':['end-call','call_ended'],end_call:['end-call','call_ended']};
-  for(const [event,outputs] of Object.entries(aliases)) socket.on(event,(data={})=>{
-    const target=data.to||data.targetSocketId||data.callerSocketId||([...callPeers].length===1?[...callPeers][0]:null);
-    if(!callPeers.has(target)) return;
-    for(const output of outputs) io.to(target).emit(output,{...data,fromSocketId:socket.id,responderSocketId:socket.id});
-    if(event.includes('end')||event.includes('reject')) {callPeers.delete(target);io.sockets.sockets.get(target)?.data.callPeers.delete(socket.id);}
+  function getCall(userId, callId) {
+    const ids = userCallSessions.get(String(userId));
+    if (!ids || !ids.size) return null;
+    if (callId) {
+      const call = activeCallSessions.get(String(callId));
+      return call && ids.has(call.id) ? call : null;
+    }
+    // Old clients omit callId; accept only an unambiguous active call.
+    return ids.size === 1 ? activeCallSessions.get([...ids][0]) : null;
+  }
+  function removeCall(call) {
+    if (!call || !activeCallSessions.delete(call.id)) return;
+    for (const id of [call.callerId, call.recipientId]) {
+      const ids = userCallSessions.get(id);
+      if (ids) { ids.delete(call.id); if (!ids.size) userCallSessions.delete(id); }
+    }
+  }
+  function startCall(data = {}) {
+    const sender = authenticatedCaller();
+    const recipient = db.getUser(data.userToCall || data.recipientId) ||
+      (data.recipientPhone && db.findUserByPhone(data.recipientPhone));
+    if (!sender || !recipient || !(recipient.phoneVerified || recipient.emailVerified) ||
+        String(sender.id) === String(recipient.id) || db.isBlocked(sender.id, recipient.id)) {
+      return socket.emit('call-rejected', {reason:'Recipient not available'});
+    }
+    if (userCallSessions.has(String(sender.id)) || userCallSessions.has(String(recipient.id))) {
+      return socket.emit('call-rejected', {reason:'User is already in a call'});
+    }
+    const room = io.sockets.adapter.rooms.get(`user_${recipient.id}`);
+    const peerId = [...(room || [])].find(id => {
+      const peer = io.sockets.sockets.get(id);
+      const auth = peer && db.validateSession(peer.data.token);
+      return id !== socket.id && String(auth?.user?.id) === String(recipient.id);
+    });
+    if (!peerId) {
+      for (const t of db.getPushTokens(recipient.id)) {
+        fcmService.sendCallNotification(t.token, {callerName:sender.name, callerId:sender.id,
+          callType:data.callType || data.type, callId:data.callId});
+      }
+      return socket.emit('call-rejected', {reason:'Recipient offline'});
+    }
+    const id = crypto.randomUUID();
+    const call = {id, callerId:String(sender.id), recipientId:String(recipient.id),
+      createdAt:Date.now(), state:'ringing'};
+    activeCallSessions.set(id, call);
+    for (const userId of [call.callerId, call.recipientId]) {
+      if (!userCallSessions.has(userId)) userCallSessions.set(userId, new Set());
+      userCallSessions.get(userId).add(id);
+    }
+    const payload = {...data, callId:id, callerId:sender.id, callerName:sender.name,
+      callerPhone:sender.phone, fromSocketId:socket.id, callerSocketId:socket.id};
+    // Return the authoritative session ID to the outgoing caller before ringing the peer.
+    socket.emit('call-started', {callId:id, recipientId:recipient.id});
+    const remote = io.sockets.sockets.get(peerId);
+    remote.emit('incoming-call', payload);
+    remote.emit('incoming_call', payload); // Legacy event compatibility.
+    console.log('[CALL ROUTE] delivered', id);
+  }
+  for (const event of ['call-user','call_user']) socket.on(event, startCall);
+  const aliases = {
+    'call-accepted':['call-accepted','call_accepted'],
+    'accept_call':['call-accepted','call_accepted'],
+    'ice-candidate':['ice-candidate','ice_candidate'],
+    'ice_candidate':['ice-candidate','ice_candidate'],
+    'call-rejected':['call-rejected','call_rejected'],
+    'reject_call':['call-rejected','call_rejected'],
+    'end-call':['end-call','call_ended'],
+    'end_call':['end-call','call_ended']
+  };
+  for (const [event, outputs] of Object.entries(aliases)) socket.on(event, (data = {}) => {
+    const sender = authenticatedCaller();
+    if (!sender) return;
+    const call = getCall(sender.id, data?.callId);
+    if (!call) return;
+    const userId = String(sender.id);
+    const caller = userId === call.callerId;
+    const recipient = userId === call.recipientId;
+    if (!caller && !recipient) return;
+    const accepting = event === 'call-accepted' || event === 'accept_call';
+    const rejecting = event === 'call-rejected' || event === 'reject_call';
+    const ending = event === 'end-call' || event === 'end_call';
+    if (accepting && (!recipient || call.state !== 'ringing')) return;
+    if (rejecting && !recipient) return;
+    if (accepting) call.state = 'accepted';
+    const peerUserId = caller ? call.recipientId : call.callerId;
+    const payload = {...data, callId:call.id, fromSocketId:socket.id,
+      responderSocketId:socket.id};
+    // Never trust arbitrary target socket IDs supplied by the client.
+    for (const output of outputs) io.to(`user_${peerUserId}`).emit(output, payload);
+    if (ending || rejecting) removeCall(call);
   });
   socket.on('disconnect', () => {
     activeUsers.delete(socket.id);
-    for(const peer of callPeers) io.sockets.sockets.get(peer)?.data.callPeers.delete(socket.id);
+    // Keep the account-scoped call alive across temporary socket reconnects.
   });
 });
 
