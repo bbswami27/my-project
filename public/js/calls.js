@@ -930,6 +930,29 @@ emitSocketEvent(eventName, payload) {
     });
   }
 
+  // Close a stale call UI when the server no longer has this call session.
+  // Also runs after socket reconnect; never deletes call history.
+  async reconcileCallSession() {
+    const call = this.activeCall;
+    if (!call?.callId) return;
+    const token = window.AuthManager?.authToken || localStorage.getItem('gitpit_auth_token') || '';
+    if (!token) return;
+    try {
+      const response = await fetch((window.API_BASE || '') + '/api/calls/active', {
+        headers: {Authorization:'Bearer ' + token}, cache:'no-store'
+      });
+      if (!response.ok) return;
+      const result = await response.json();
+      if (!result?.success || !Array.isArray(result.calls)) return;
+      if (this.activeCall === call && !result.calls.some(item => String(item.callId) === String(call.callId))) {
+        console.info('[CALL] Server session ended; closing stale call UI', call.callId);
+        this.endCall(true);
+      }
+    } catch (error) {
+      console.warn('[CALL] Reconciliation deferred:', error.message);
+    }
+  }
+
   // ==========================================
   // CALL TERMINATION & LOGS
   // ==========================================
